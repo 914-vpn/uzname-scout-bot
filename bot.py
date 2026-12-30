@@ -33,9 +33,9 @@ from telethon.tl.functions.account import CheckUsernameRequest
 
 # Офлайн-словарь частотности (без ключей и сети). Без него бот тоже работает.
 try:
-    from wordfreq import zipf_frequency
+    from wordfreq import zipf_frequency, top_n_list
 except ImportError:
-    zipf_frequency = None
+    zipf_frequency = top_n_list = None
 
 
 # ─────────────────────────── КОНФИГ ───────────────────────────
@@ -61,6 +61,7 @@ MTPROTO_PAUSE = 2.0      # секунд между запросами checkUsern
 MTPROTO_PER_RUN = 25     # максимум таких запросов за один поиск
 ENOUGH_FREE = 10         # нашли столько свободных — дальше не проверяем
 CACHE_TTL = 600          # секунд помним результат проверки
+MIN_PRICE = 50           # в поиске и рандоме: средняя оценка не ниже этой, $
 
 
 # ─────────────────────────── СЛОВАРИ ──────────────────────────
@@ -338,7 +339,7 @@ def analyze(username: str) -> dict:
     """Оценка ликвидности: диапазон в долларах, уровень спроса и причины."""
     u = username.lstrip("@").lower()
     if not RE_VALID.match(u):
-        return {"lo": 0, "hi": 0, "liquidity": "нет", "reasons": ["не 5–6 латинских букв"]}
+        return _analyze_other(u)
 
     five = len(u) == 5
     level = word_level(u)
@@ -391,6 +392,45 @@ def analyze(username: str) -> dict:
     return {"lo": lo, "hi": hi, "liquidity": liquidity, "reasons": reasons}
 
 
+RE_ANY = re.compile(r"^[a-z][a-z0-9_]{3,31}$")
+
+
+def _analyze_other(u: str) -> dict:
+    """4 символа, 7+ символов, а также юзы с цифрами и _."""
+    if not RE_ANY.match(u):
+        return {"lo": 0, "hi": 0, "liquidity": "нет", "reasons": ["такого юза не может быть"]}
+    n = len(u)
+    plain = u.isalpha()
+    level = word_level(u) if plain else 0
+    if n == 4:
+        if level >= 2:
+            lo, hi, liq = 5000, 30000, "высокая"
+        elif plain:
+            lo, hi, liq = 2500, 10000, "средняя"
+        else:
+            lo, hi, liq = 1000, 5000, "средняя"
+        reasons = ["4 символа: продаются только через Fragment"]
+    elif level >= 2:
+        lo, hi = (50, 500) if level == 3 else (10, 80)
+        liq = "средняя" if level == 3 else "низкая"
+        reasons = ["длинное слово с высоким спросом" if level == 3 else "длинное слово"]
+    else:
+        base = re.sub(r"[0-9_]+$", "", u)
+        if base != u and word_level(base) >= 2:
+            lo, hi, liq = 3, 30, "низкая"
+            reasons = [f"слово {base} с цифрами или _: дешевле чистого"]
+        else:
+            lo, hi, liq = 0, 7, "почти нет"
+            reasons = ["не слово: спроса почти нет"]
+    reasons.append(f"длина {n}")
+    return {"lo": lo, "hi": hi, "liquidity": liq, "reasons": reasons}
+
+
+def is_pricey(username: str) -> bool:
+    lo, hi = estimate(username)
+    return (lo + hi) / 2 >= MIN_PRICE
+
+
 def estimate(username: str) -> tuple[int, int]:
     a = analyze(username)
     return (a["lo"], a["hi"])
@@ -400,6 +440,12 @@ def rank(username: str) -> tuple:
     """Ключ сортировки: сначала дороже."""
     lo, hi = estimate(username)
     return (hi, lo, -len(username), _is_alternating(username.lower()))
+
+
+def clean_name(raw: str) -> str:
+    name = raw.strip().lower()
+    name = re.sub(r"^(https?://)?t\.me/", "", name)
+    return name.lstrip("@").rstrip("/")
 
 
 def price(lo: int, hi: int) -> str:
@@ -509,6 +555,22 @@ def random_batch(count: int = 80) -> list[str]:
     batch = list(out)
     random.shuffle(batch)
     return batch
+
+
+_shown: set[str] = set()   # уже проверенные, чтобы каждое нажатие шло дальше
+
+
+def pricey_batch(count: int = 150) -> list[str]:
+    """Только настоящие слова, которые проходят порог цены."""
+    words = HOT_WORDS | COMMON_WORDS
+    if top_n_list:
+        words = words | set(top_n_list("en", 40000))
+    pool = [w for w in words if RE_VALID.match(w) and is_pricey(w)]
+    fresh = [w for w in pool if w not in _shown]
+    if len(fresh) < count:
+        _shown.clear()
+        fresh = pool
+    return random.sample(fresh, min(count, len(fresh)))
 
 
 # ─────────────────────────── CHECKER ──────────────────────────
@@ -650,10 +712,11 @@ class Checker:
                 flood = wait
                 break
             checked += 1
+            _shown.add(name)
             if status != "taken":
                 used += 1
             counts[status] = counts.get(status, 0) + 1
-            if status == "free":
+            if status == "free" and is_pricey(name):
                 lo, hi = estimate(name)
                 free.append((name, lo, hi))
                 add_top(name, lo, hi)
@@ -686,7 +749,7 @@ def get_top_today() -> list[tuple[str, int, int]]:
 # ─────────────────────────── КЛАВИАТУРЫ ───────────────────────
 MENU_TEXTS = {
     "🔍 Искать юз", "🥊 Битва юзов", "🎲 Рандом",
-    "✅ Проверить @", "📊 Топ дня", "❓ Помощь",
+    "✅ Проверить @", "💰 Цена юза", "📊 Топ дня", "❓ Помощь",
 }
 
 
@@ -697,6 +760,7 @@ def main_menu() -> ReplyKeyboardMarkup:
             [KeyboardButton(text="🥊 Битва юзов")],
             [KeyboardButton(text="🎲 Рандом")],
             [KeyboardButton(text="✅ Проверить @")],
+            [KeyboardButton(text="💰 Цена юза")],
             [KeyboardButton(text="📊 Топ дня"), KeyboardButton(text="❓ Помощь")],
         ],
         resize_keyboard=True,
@@ -719,6 +783,7 @@ class S(StatesGroup):
     search = State()
     battle = State()
     check = State()
+    value = State()
 
 
 HELP_TEXT = (
@@ -726,8 +791,9 @@ HELP_TEXT = (
     "🔍 <b>Искать юз</b> — введи слово (<code>shop</code>) или шаблон (<code>ab?d</code>).\n"
     "Бот соберёт варианты 5–6 букв (только A–Z), проверит и покажет свободные с оценкой.\n\n"
     "🥊 <b>Битва юзов</b> — два имени через пробел: <code>@bravo @lumen</code>\n\n"
-    "🎲 <b>Рандом</b> — слова и произносимые имена, со статусом и ценой.\n\n"
+    f"🎲 <b>Рандом</b> — свободные слова с оценкой от ${MIN_PRICE}.\n\n"
     "✅ <b>Проверить @</b> — быстрая проверка одного имени.\n\n"
+    "💰 <b>Цена юза</b> — примерная оценка любого юза, даже занятого.\n\n"
     "📊 <b>Топ дня</b> — самые дорогие свободные, найденные сегодня.\n\n"
     "⚠️ <b>Важно</b>\n"
     "• Оценка — догадка по признакам имени, а не цена продажи. Большинство выдуманных имён никто не купит.\n"
@@ -811,7 +877,8 @@ def _report(title: str, free, counts, checked, flood) -> str:
             lines.append(f"{i}. <code>{name}</code> — <b>{price(lo, hi)}</b> · свободен ✅")
         lines += ["", "<i>Оценка примерная, продажа не гарантирована.</i>"]
     else:
-        lines += ["", "😕 Свободных в этой попытке нет. Попробуй ещё раз или другое слово."]
+        lines += ["", f"😕 Свободных от ${MIN_PRICE} в этот раз нет. Дорогие слова почти всегда "
+                      "заняты. Нажми ещё раз: проверю другие."]
     return "\n".join(lines)
 
 
@@ -832,11 +899,21 @@ async def _run_scan(m: Message, checker: Checker, names: list[str], title: str):
         _busy.discard(m.chat.id)
 
 
+@router.message(F.text == "💰 Цена юза")
+@router.message(Command("price"))
+async def on_value(m: Message, state: FSMContext):
+    await state.set_state(S.value)
+    await m.answer(
+        "Отправь любой юз, занятый или свободный: <code>@bravo</code>",
+        reply_markup=cancel_kb(),
+    )
+
+
 @router.message(F.text == "🎲 Рандом")
 @router.message(Command("random"))
 async def do_random(m: Message, state: FSMContext, checker: Checker):
     await state.clear()
-    await _run_scan(m, checker, random_batch(count=80), "🎲 <b>Рандом</b>")
+    await _run_scan(m, checker, pricey_batch(), f"🎲 <b>Рандом</b> · средняя оценка от ${MIN_PRICE}")
 
 
 @router.message(F.text == "📊 Топ дня")
@@ -873,11 +950,21 @@ async def do_search(m: Message, state: FSMContext, checker: Checker):
         )
         return
 
+    variants = [v for v in variants if is_pricey(v)]
+    if not variants:
+        await m.answer(
+            f"По этому запросу нет вариантов с оценкой от ${MIN_PRICE}. "
+            "Приставки и лишние буквы к слову почти ничего не стоят. "
+            "Цену самого слова покажет «💰 Цена юза».",
+            reply_markup=main_menu(),
+        )
+        return
+
     await _run_scan(m, checker, variants, f"🔍 <b>Поиск:</b> <code>{html.escape(text)}</code>")
 
 
 @router.message(S.battle)
-async def do_battle(m: Message, state: FSMContext, checker: Checker):
+async def do_battle(m: Message, state: FSMContext):
     parts = (m.text or "").lower().split()
     await state.clear()
 
@@ -885,40 +972,17 @@ async def do_battle(m: Message, state: FSMContext, checker: Checker):
         await m.answer("Нужно ровно два имени через пробел.", reply_markup=main_menu())
         return
 
-    a, b = parts[0].lstrip("@"), parts[1].lstrip("@")
+    a, b = (clean_name(x) for x in parts)
 
     for name in (a, b):
-        if not RE_VALID.match(name):
+        if not RE_ANY.match(name):
             await m.answer(
-                f"⚠️ <code>{html.escape(name)}</code> не подходит: нужно 5–6 букв, только A–Z.",
+                f"⚠️ <code>{html.escape(name)}</code> не похоже на юз: латиница, цифры, _, от 4 символов.",
                 reply_markup=main_menu(),
             )
             return
     if a == b:
         await m.answer("Нужны два разных имени.", reply_markup=main_menu())
-        return
-
-    sa, wa = await checker.check(a)
-    sb, wb = await checker.check(b)
-
-    if "flood" in (sa, sb):
-        await m.answer(f"⏳ FloodWait {wa or wb} сек. Попробуй позже.", reply_markup=main_menu())
-        return
-    if "error" in (sa, sb):
-        await m.answer("⚠️ Не удалось проверить, попробуй ещё раз.", reply_markup=main_menu())
-        return
-
-    if sa != "free" and sb != "free":
-        await m.answer("Оба имени недоступны — сравнивать нечего.", reply_markup=main_menu())
-        return
-
-    if sa != "free" or sb != "free":
-        closed, opened = (a, b) if sa != "free" else (b, a)
-        await m.answer(
-            f"🔒 <code>{closed}</code> недоступен, вердикт не выношу.\n"
-            f"✅ <code>{opened}</code> свободен — {price(*estimate(opened))}",
-            reply_markup=main_menu(),
-        )
         return
 
     if estimate(a) == estimate(b):
@@ -931,6 +995,35 @@ async def do_battle(m: Message, state: FSMContext, checker: Checker):
         f"<code>{a}</code> — {price(*estimate(a))}\n"
         f"<code>{b}</code> — {price(*estimate(b))}\n\n"
         f"{verdict}\n{explain(a, b)}",
+        reply_markup=main_menu(),
+    )
+
+
+@router.message(S.value)
+async def do_value(m: Message, state: FSMContext, checker: Checker):
+    name = clean_name(m.text or "")
+    await state.clear()
+
+    if not RE_ANY.match(name):
+        await m.answer("⚠️ Латиница, цифры и _, от 4 до 32 символов.", reply_markup=main_menu())
+        return
+
+    info = analyze(name)
+    if await checker._taken_on_tme(name):
+        status = "занят"
+    else:
+        status = "профиль не найден (проверь кнопкой «✅ Проверить @»)"
+    mid = (info["lo"] + info["hi"]) // 2
+
+    await m.answer(
+        f"💰 <code>{name}</code>\n"
+        f"Оценка: <b>{price(info['lo'], info['hi'])}</b> (середина около ${mid})\n"
+        f"Ликвидность: {info['liquidity']}\n"
+        f"Почему: {', '.join(info['reasons'])}\n"
+        f"Статус: {status}\n\n"
+        f"Ставки и реальные продажи этого юза, если они были:\n"
+        f"https://fragment.com/username/{name}\n\n"
+        f"<i>Это не точная цена: точную назовёт только покупатель.</i>",
         reply_markup=main_menu(),
     )
 
@@ -962,7 +1055,8 @@ async def do_check(m: Message, state: FSMContext, checker: Checker):
     info = analyze(name)
 
     if status == "free":
-        add_top(name, info["lo"], info["hi"])
+        if is_pricey(name):
+            add_top(name, info["lo"], info["hi"])
         await m.answer(
             f"✅ <code>{name}</code> <b>свободен</b>\n"
             f"💰 Оценка: <b>{price(info['lo'], info['hi'])}</b>\n"
